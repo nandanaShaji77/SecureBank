@@ -3,7 +3,7 @@
 ## 1. Start the Full Banking Stack
 
 ```bash
-cp .env.example .env
+# Optionally create a local .env file to override default dev settings in docker-compose.yml
 docker compose up -d --build
 ```
 

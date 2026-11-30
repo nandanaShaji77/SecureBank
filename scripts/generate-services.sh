@@ -77,7 +77,7 @@ $routes_md
 
 ## Configuration
 
-Environment variables are listed in the root \`.env.example\`. Do not commit secrets.
+Environment variables are configured via \`docker-compose.yml\` or a local gitignored \`.env\` file. Do not commit secrets.
 MD
 
   cat > "$dir/src/index.js" <<JS

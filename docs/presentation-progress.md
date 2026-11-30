@@ -64,24 +64,19 @@ Key engineering highlights to mention during the presentation:
 
 Run these commands from the repository root (`/home/kratos/SecureBank`):
 
-### Step 1: Prepare environment config (first-time setup)
-```bash
-cp -n .env.example .env
-```
-*(Optional: Docker Compose also provides local dev defaults if `.env` is omitted.)*
-
-### Step 2: Start the core application stack (Gateway, Frontend, 7 Services, Postgres, Redis)
+### Step 1: Start the Core Banking Stack (Gateway, Frontend, 7 Services, Postgres, Redis)
+*(Docker Compose provides local dev defaults automatically; you can optionally add a gitignored `.env` file to override them.)*
 ```bash
 docker compose up -d --build
 ```
 
-### Step 3: Verify all 11 containers are healthy
+### Step 2: Verify all 11 containers are healthy
 ```bash
 docker compose ps
 ```
 All containers (`securebank-gateway`, `securebank-frontend`, `securebank-postgres`, `securebank-redis`, and all 7 backend services) should report `(healthy)`.
 
-### Step 4: (Optional) Start the Observability Stack for live monitoring demo
+### Step 3: (Optional) Start the Observability Stack for live monitoring demo
 ```bash
 docker compose -f docker-compose.yml -f docker/compose.observability.yml up -d
 ```

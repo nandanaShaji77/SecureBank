@@ -25,4 +25,4 @@ npm run dev
 
 ## Configuration
 
-Environment variables are listed in the root `.env.example`. Do not commit secrets.
+Environment variables are configured via `docker-compose.yml` or a local gitignored `.env` file. Do not commit secrets.
