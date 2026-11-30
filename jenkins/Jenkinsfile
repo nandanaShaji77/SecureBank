@@ -1,0 +1,163 @@
+pipeline {
+  agent any
+
+  options {
+    timestamps()
+    timeout(time: 30, unit: 'MINUTES')
+    disableConcurrentBuilds()
+  }
+
+  environment {
+    AWS_REGION       = 'us-east-1'
+    ECR_REGISTRY     = credentials('aws-ecr-registry')
+    IMAGE_TAG        = "${env.BUILD_NUMBER}-${env.GIT_COMMIT?.take(7) ?: 'local'}"
+    SONAR_HOST_URL   = credentials('sonarqube-url')
+    GITOPS_BRANCH    = 'main'
+    SERVICES         = 'auth-service account-service transaction-service payment-service fraud-detection-service notification-service admin-service'
+  }
+
+  stages {
+    stage('1. Checkout') {
+      steps {
+        checkout scm
+      }
+    }
+
+    stage('2. Install & Build') {
+      steps {
+        sh '''
+          set -e
+          (cd backend/shared && npm ci --no-audit --no-fund)
+          for svc in $SERVICES; do
+            (cd "backend/$svc" && npm ci --no-audit --no-fund)
+          done
+          (cd frontend && npm ci --no-audit --no-fund && npm run build)
+        '''
+      }
+    }
+
+    stage('3. Unit Tests') {
+      steps {
+        sh '''
+          set -e
+          for svc in $SERVICES; do
+            (cd "backend/$svc" && npm test)
+          done
+          node --test tests/unit/*.test.js
+        '''
+      }
+    }
+
+    stage('4. API & Integration Verification') {
+      steps {
+        sh '''
+          set -e
+          docker compose up -d --build
+          ./scripts/migrate.sh
+          node tests/integration/run.mjs
+          docker run --rm --network host -v "$PWD/tests/api:/etc/newman" \
+            postman/newman:alpine run securebank.postman_collection.json -e local.postman_environment.json
+        '''
+      }
+      post {
+        always {
+          sh 'docker compose down -v || true'
+        }
+      }
+    }
+
+    stage('5. SonarQube Code Quality') {
+      steps {
+        withSonarQubeEnv('SonarQube') {
+          sh 'sonar-scanner -Dproject.settings=security/sonar-project.properties'
+        }
+      }
+    }
+
+    stage('6. Gitleaks Secret Detection') {
+      steps {
+        sh '''
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+            detect --source="/repo" --config="/repo/security/.gitleaks.toml" --exit-code 1
+        '''
+      }
+    }
+
+    stage('7. OWASP Dependency-Check') {
+      steps {
+        sh '''
+          docker run --rm -v "$PWD:/src" -v "$PWD/reports:/report" \
+            owasp/dependency-check:latest \
+            --scan /src/backend --scan /src/frontend \
+            --format HTML --format JSON --out /report --project SecureBank
+        '''
+      }
+    }
+
+    stage('8. Build Docker Images') {
+      steps {
+        sh '''
+          set -e
+          for svc in $SERVICES; do
+            docker build -f "backend/$svc/Dockerfile" -t "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}" backend/
+          done
+          docker build -t "${ECR_REGISTRY}/securebank/frontend:${IMAGE_TAG}" frontend/
+          docker build -t "${ECR_REGISTRY}/securebank/api-gateway:${IMAGE_TAG}" api-gateway/
+        '''
+      }
+    }
+
+    stage('9. Trivy Container Vulnerability Scan') {
+      steps {
+        sh '''
+          set -e
+          for svc in $SERVICES frontend api-gateway; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              aquasec/trivy:latest image --exit-code 1 --severity CRITICAL --ignore-unfixed \
+              "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
+          done
+        '''
+      }
+    }
+
+    stage('10. Push Images to Amazon ECR') {
+      when {
+        branch 'main'
+      }
+      steps {
+        sh '''
+          set -e
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+          for svc in $SERVICES frontend api-gateway; do
+            docker push "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
+          done
+        '''
+      }
+    }
+
+    stage('11. Update GitOps Manifests for Argo CD') {
+      when {
+        branch 'main'
+      }
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'github-gitops-creds', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
+          sh '''
+            set -e
+            sed -i "s|tag: .*|tag: \"${IMAGE_TAG}\"|" helm/securebank/values-prod.yaml
+            git config user.name "jenkins-ci"
+            git config user.email "ci@securebank.local"
+            git add helm/securebank/values-prod.yaml
+            git commit -m "chore(gitops): bump SecureBank image tag to ${IMAGE_TAG}" || true
+            git push origin HEAD:${GITOPS_BRANCH}
+          '''
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
+    }
+  }
+}
