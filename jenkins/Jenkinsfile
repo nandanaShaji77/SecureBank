@@ -42,37 +42,66 @@ pipeline {
       }
       steps {
         withCredentials([usernamePassword(credentialsId: 'aws-ecr-creds', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
-          sh '''
-            set +x
-            set -e
-            export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
-            export AWS_DEFAULT_REGION="$AWS_REGION"
-            export AWS_PAGER=""
-            actual_account=$(aws sts get-caller-identity --query Account --output text)
-            if [ "$actual_account" != "$AWS_ACCOUNT_ID" ]; then
-              echo "AWS credential account does not match configured AWS_ACCOUNT_ID. Check the Jenkinsfile account; no secret values were printed."
-              exit 1
-            fi
-            echo "AWS identity verified for the configured account."
-            missing=0
-            for repository in auth-service account-service transaction-service payment-service fraud-detection-service notification-service admin-service frontend api-gateway; do
-              if aws ecr describe-repositories \\
-                --registry-id "$AWS_ACCOUNT_ID" \\
-                --repository-names "securebank/$repository" \\
-                --query 'repositories[0].repositoryName' \\
-                --output text >/dev/null 2>&1; then
-                echo "ECR repository available: securebank/$repository"
-              else
-                echo "ECR repository missing or access denied: securebank/$repository"
-                missing=1
+          script {
+            runCrossPlatform('''
+              set +x
+              set -e
+              export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+              export AWS_DEFAULT_REGION="$AWS_REGION"
+              export AWS_PAGER=""
+              actual_account=$(aws sts get-caller-identity --query Account --output text)
+              if [ "$actual_account" != "$AWS_ACCOUNT_ID" ]; then
+                echo "AWS credential account does not match configured AWS_ACCOUNT_ID. Check the Jenkinsfile account; no secret values were printed."
+                exit 1
               fi
-            done
-            if [ "$missing" -ne 0 ]; then
-              echo "Create the listed ECR repositories or grant ecr:DescribeRepositories, then rerun this read-only check."
-              exit 1
-            fi
-            echo "Read-only AWS/ECR verification passed. No images were pushed."
-          '''
+              echo "AWS identity verified for the configured account."
+              missing=0
+              for repository in auth-service account-service transaction-service payment-service fraud-detection-service notification-service admin-service frontend api-gateway; do
+                if aws ecr describe-repositories \
+                  --registry-id "$AWS_ACCOUNT_ID" \
+                  --repository-names "securebank/$repository" \
+                  --query 'repositories[0].repositoryName' \
+                  --output text >/dev/null 2>&1; then
+                  echo "ECR repository available: securebank/$repository"
+                else
+                  echo "ECR repository missing or access denied: securebank/$repository"
+                  missing=1
+                fi
+              done
+              if [ "$missing" -ne 0 ]; then
+                echo "Create the listed ECR repositories or grant ecr:DescribeRepositories, then rerun this read-only check."
+                exit 1
+              fi
+              echo "Read-only AWS/ECR verification passed. No images were pushed."
+            ''', '''
+              @echo off
+              setlocal EnableDelayedExpansion
+              set "AWS_DEFAULT_REGION=%AWS_REGION%"
+              set "AWS_PAGER="
+              set "ACTUAL_ACCOUNT="
+              for /f "delims=" %%A in ('aws sts get-caller-identity --query Account --output text 2^>nul') do set "ACTUAL_ACCOUNT=%%A"
+              if not "!ACTUAL_ACCOUNT!"=="%AWS_ACCOUNT_ID%" (
+                echo AWS credential account does not match configured AWS_ACCOUNT_ID. Check the Jenkinsfile account; no secret values were printed.
+                exit /b 1
+              )
+              echo AWS identity verified for the configured account.
+              set "MISSING=0"
+              for %%R in (auth-service account-service transaction-service payment-service fraud-detection-service notification-service admin-service frontend api-gateway) do (
+                aws ecr describe-repositories --registry-id "%AWS_ACCOUNT_ID%" --repository-names "securebank/%%R" --query "repositories[0].repositoryName" --output text >nul 2>&1
+                if errorlevel 1 (
+                  echo ECR repository missing or access denied: securebank/%%R
+                  set "MISSING=1"
+                ) else (
+                  echo ECR repository available: securebank/%%R
+                )
+              )
+              if not "!MISSING!"=="0" (
+                echo Create the listed ECR repositories or grant ecr:DescribeRepositories, then rerun this read-only check.
+                exit /b 1
+              )
+              echo Read-only AWS/ECR verification passed. No images were pushed.
+            ''')
+          }
         }
       }
     }
@@ -83,14 +112,30 @@ pipeline {
       }
 
       steps {
-        sh '''
-          set -e
-          (cd backend/shared && npm ci --no-audit --no-fund)
-          for svc in $SERVICES; do
-            (cd "backend/$svc" && npm ci --no-audit --no-fund)
-          done
-          (cd frontend && npm ci --no-audit --no-fund && npm run build)
-        '''
+        script {
+          runCrossPlatform('''
+            set -e
+            (cd backend/shared && npm ci --no-audit --no-fund)
+            for svc in $SERVICES; do
+              (cd "backend/$svc" && npm ci --no-audit --no-fund)
+            done
+            (cd frontend && npm ci --no-audit --no-fund && npm run build)
+          ''', '''
+            @echo off
+            pushd backend\\shared || exit /b 1
+            call npm ci --no-audit --no-fund || exit /b 1
+            popd
+            for %%S in (%SERVICES%) do (
+              pushd "backend\\%%S" || exit /b 1
+              call npm ci --no-audit --no-fund || exit /b 1
+              popd
+            )
+            pushd frontend || exit /b 1
+            call npm ci --no-audit --no-fund || exit /b 1
+            call npm run build || exit /b 1
+            popd
+          ''')
+        }
       }
     }
 
@@ -99,13 +144,23 @@ pipeline {
         not { expression { return params.VERIFY_AWS_ECR_ONLY } }
       }
       steps {
-        sh '''
-          set -e
-          for svc in $SERVICES; do
-            (cd "backend/$svc" && npm test)
-          done
-          node --test tests/unit/*.test.js
-        '''
+        script {
+          runCrossPlatform('''
+            set -e
+            for svc in $SERVICES; do
+              (cd "backend/$svc" && npm test)
+            done
+            node --test tests/unit/*.test.js
+          ''', '''
+            @echo off
+            for %%S in (%SERVICES%) do (
+              pushd "backend\\%%S" || exit /b 1
+              call npm test || exit /b 1
+              popd
+            )
+            node --test tests/unit/*.test.js || exit /b 1
+          ''')
+        }
       }
     }
 
@@ -117,30 +172,129 @@ pipeline {
         }
       }
       steps {
-        sh '''
-          set -e
-          STARTED_BY_CI=0
-          if ! curl -sf http://localhost:8080/health >/dev/null 2>&1; then
-            STARTED_BY_CI=1
-            docker compose up -d --build
-            for i in $(seq 1 30); do
-              if curl -sf http://localhost:8080/health >/dev/null 2>&1; then break; fi
-              sleep 2
-            done
-            ./scripts/migrate.sh
-          fi
+        script {
+          if (isUnix()) {
+            sh '''
+              set -e
+              STARTED_BY_CI=0
+              if ! curl -sf http://localhost:8080/health >/dev/null 2>&1; then
+                STARTED_BY_CI=1
+                docker compose up -d --build
+                for i in $(seq 1 30); do
+                  if curl -sf http://localhost:8080/health >/dev/null 2>&1; then break; fi
+                  sleep 2
+                done
+                ./scripts/migrate.sh
+              fi
 
-          cleanup() {
-            if [ "$STARTED_BY_CI" = "1" ]; then
-              docker compose down -v --remove-orphans || true
-            fi
+              cleanup() {
+                if [ "$STARTED_BY_CI" = "1" ]; then
+                  docker compose down -v --remove-orphans || true
+                fi
+              }
+              trap cleanup EXIT
+
+              node tests/integration/run.mjs
+              docker run --rm --network host -v "$PWD/tests/api:/etc/newman" \
+                postman/newman:alpine run securebank.postman_collection.json -e local.postman_environment.json
+            '''
+          } else {
+            writeFile file: '.ci-stage4.ps1', text: '''
+$ErrorActionPreference = 'Stop'
+$startedByCi = $false
+$gatewayPort = if ($env:GATEWAY_PORT) { [int]$env:GATEWAY_PORT } else { 8080 }
+
+function Test-GatewayHealth([int]$Port) {
+  try {
+    $resp = Invoke-WebRequest -Uri "http://localhost:$Port/health" -UseBasicParsing -TimeoutSec 3
+    return ($resp.StatusCode -eq 200)
+  } catch {
+    return $false
+  }
+}
+
+function Test-PortInUse([int]$Port) {
+  $inUse = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+  if ($inUse) { return $true }
+  foreach ($addr in @([System.Net.IPAddress]::Any, [System.Net.IPAddress]::IPv6Any)) {
+    $listener = $null
+    try {
+      $listener = [System.Net.Sockets.TcpListener]::new($addr, $Port)
+      $listener.Start()
+    } catch {
+      return $true
+    } finally {
+      if ($listener) { $listener.Stop() }
+    }
+  }
+  return $false
+}
+
+try {
+  if (-not (Test-GatewayHealth $gatewayPort)) {
+    if (Test-PortInUse $gatewayPort) {
+      $found = $false
+      foreach ($candidate in 18080..18090) {
+        if (-not (Test-PortInUse $candidate)) {
+          $gatewayPort = $candidate
+          $found = $true
+          break
+        }
+      }
+      if (-not $found) {
+        throw "Port $gatewayPort is already in use and no fallback port in 18080..18090 is available."
+      }
+      Write-Host "Default port 8080 is in use (e.g. Jenkins); using GATEWAY_PORT=$gatewayPort"
+    }
+
+    $env:GATEWAY_PORT = "$gatewayPort"
+    $startedByCi = $true
+    docker compose up -d --build
+    if ($LASTEXITCODE -ne 0) { throw "docker compose up failed with exit code $LASTEXITCODE" }
+
+    $healthy = $false
+    for ($i = 1; $i -le 30; $i++) {
+      if (Test-GatewayHealth $gatewayPort) {
+        $healthy = $true
+        break
+      }
+      Start-Sleep -Seconds 2
+    }
+    if (-not $healthy) {
+      throw "API gateway did not become healthy on http://localhost:$gatewayPort/health within 60s"
+    }
+
+    $dbName = if ($env:DB_NAME) { $env:DB_NAME } else { 'securebank' }
+    $dbUser = if ($env:DB_USER) { $env:DB_USER } else { 'securebank' }
+    Get-ChildItem -Path 'database\\migrations' -Filter '*.sql' | Sort-Object Name | ForEach-Object {
+      Write-Host "Applying migration: $($_.FullName)"
+      cmd /c "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $dbUser -d $dbName < `"$($_.FullName)`""
+      if ($LASTEXITCODE -ne 0) { throw "Migration failed: $($_.Name)" }
+    }
+  }
+
+  $env:API_BASE_URL = "http://localhost:$gatewayPort"
+  node tests/integration/run.mjs
+  if ($LASTEXITCODE -ne 0) { throw "Integration tests failed with exit code $LASTEXITCODE" }
+
+  $apiDir = (Resolve-Path 'tests\\api').Path
+  docker run --rm --network securebank-net -v "${apiDir}:/etc/newman" `
+    postman/newman:alpine run securebank.postman_collection.json -e local.postman_environment.json `
+    --env-var "baseUrl=http://api-gateway:8080"
+  if ($LASTEXITCODE -ne 0) { throw "Newman API tests failed with exit code $LASTEXITCODE" }
+} finally {
+  if ($startedByCi) {
+    docker compose down -v --remove-orphans
+  }
+}
+'''
+            try {
+              bat 'powershell -NoProfile -ExecutionPolicy Bypass -File .ci-stage4.ps1'
+            } finally {
+              bat 'if exist .ci-stage4.ps1 del /f /q .ci-stage4.ps1'
+            }
           }
-          trap cleanup EXIT
-
-          node tests/integration/run.mjs
-          docker run --rm --network host -v "$PWD/tests/api:/etc/newman" \
-            postman/newman:alpine run securebank.postman_collection.json -e local.postman_environment.json
-        '''
+        }
       }
     }
 
@@ -152,14 +306,21 @@ pipeline {
         }
       }
       steps {
-        sh '''
-          set -e
-          docker run --rm -v "$PWD:/usr/src" \
-            -e SONAR_HOST_URL="${SONAR_HOST_URL:-http://host.docker.internal:9000}" \
-            -e SONAR_TOKEN="${SONAR_TOKEN:-}" \
-            sonarsource/sonar-scanner-cli:latest \
-            -Dproject.settings=security/sonar-project.properties
-        '''
+        script {
+          runCrossPlatform('''
+            set -e
+            docker run --rm -v "$PWD:/usr/src" \
+              -e SONAR_HOST_URL="${SONAR_HOST_URL:-http://host.docker.internal:9000}" \
+              -e SONAR_TOKEN="${SONAR_TOKEN:-}" \
+              sonarsource/sonar-scanner-cli:latest \
+              -Dproject.settings=security/sonar-project.properties
+          ''', '''
+            @echo off
+            set "SONAR_URL=%SONAR_HOST_URL%"
+            if "%SONAR_URL%"=="" set "SONAR_URL=http://host.docker.internal:9000"
+            docker run --rm -v "%CD%:/usr/src" -e "SONAR_HOST_URL=%SONAR_URL%" -e "SONAR_TOKEN=%SONAR_TOKEN%" sonarsource/sonar-scanner-cli:latest -Dproject.settings=security/sonar-project.properties || exit /b 1
+          ''')
+        }
       }
     }
 
@@ -168,10 +329,15 @@ pipeline {
         not { expression { return params.VERIFY_AWS_ECR_ONLY } }
       }
       steps {
-        sh '''
-          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
-            detect --source="/repo" --config="/repo/security/.gitleaks.toml" --no-git --exit-code 1
-        '''
+        script {
+          runCrossPlatform('''
+            docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+              detect --source="/repo" --config="/repo/security/.gitleaks.toml" --no-git --exit-code 1
+          ''', '''
+            @echo off
+            docker run --rm -v "%CD%:/repo" zricethezav/gitleaks:latest detect --source="/repo" --config="/repo/security/.gitleaks.toml" --no-git --exit-code 1 || exit /b 1
+          ''')
+        }
       }
     }
 
@@ -183,13 +349,19 @@ pipeline {
         }
       }
       steps {
-        sh '''
-          mkdir -p reports
-          docker run --rm -v "$PWD:/src" -v "$PWD/reports:/report" \
-            owasp/dependency-check:latest \
-            --scan /src/backend --scan /src/frontend \
-            --format HTML --format JSON --out /report --project SecureBank
-        '''
+        script {
+          runCrossPlatform('''
+            mkdir -p reports
+            docker run --rm -v "$PWD:/src" -v "$PWD/reports:/report" \
+              owasp/dependency-check:latest \
+              --scan /src/backend --scan /src/frontend \
+              --format HTML --format JSON --out /report --project SecureBank
+          ''', '''
+            @echo off
+            if not exist reports mkdir reports
+            docker run --rm -v "%CD%:/src" -v "%CD%\\reports:/report" owasp/dependency-check:latest --scan /src/backend --scan /src/frontend --format HTML --format JSON --out /report --project SecureBank || exit /b 1
+          ''')
+        }
       }
     }
 
@@ -198,14 +370,23 @@ pipeline {
         not { expression { return params.VERIFY_AWS_ECR_ONLY } }
       }
       steps {
-        sh '''
-          set -e
-          for svc in $SERVICES; do
-            docker build -f "backend/$svc/Dockerfile" -t "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}" backend/
-          done
-          docker build -t "${ECR_REGISTRY}/securebank/frontend:${IMAGE_TAG}" frontend/
-          docker build -t "${ECR_REGISTRY}/securebank/api-gateway:${IMAGE_TAG}" api-gateway/
-        '''
+        script {
+          runCrossPlatform('''
+            set -e
+            for svc in $SERVICES; do
+              docker build -f "backend/$svc/Dockerfile" -t "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}" backend/
+            done
+            docker build -t "${ECR_REGISTRY}/securebank/frontend:${IMAGE_TAG}" frontend/
+            docker build -t "${ECR_REGISTRY}/securebank/api-gateway:${IMAGE_TAG}" api-gateway/
+          ''', '''
+            @echo off
+            for %%S in (%SERVICES%) do (
+              docker build -f "backend\\%%S\\Dockerfile" -t "%ECR_REGISTRY%/securebank/%%S:%IMAGE_TAG%" backend/ || exit /b 1
+            )
+            docker build -t "%ECR_REGISTRY%/securebank/frontend:%IMAGE_TAG%" frontend/ || exit /b 1
+            docker build -t "%ECR_REGISTRY%/securebank/api-gateway:%IMAGE_TAG%" api-gateway/ || exit /b 1
+          ''')
+        }
       }
     }
 
@@ -217,29 +398,42 @@ pipeline {
         }
       }
       steps {
-        sh '''
-          set -e
-          TRIVY_CACHE_DIR="$WORKSPACE/.trivy-cache"
-          mkdir -p "$TRIVY_CACHE_DIR"
+        script {
+          runCrossPlatform('''
+            set -e
+            TRIVY_CACHE_DIR="$WORKSPACE/.trivy-cache"
+            mkdir -p "$TRIVY_CACHE_DIR"
 
-          # Download the vulnerability DB once, preferring Google's mirror.
-          # If neither mirror is reachable, fail closed rather than skipping scans.
-          docker run --rm \
-            -v "$TRIVY_CACHE_DIR:/root/.cache/" \
-            aquasec/trivy:latest image --timeout 10m \
-            --db-repository "mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2" \
-            --download-db-only
-
-          for svc in $SERVICES frontend api-gateway; do
-            echo "Checking ${svc} with Trivy..."
+            # Download the vulnerability DB once, preferring Google's mirror.
+            # If neither mirror is reachable, fail closed rather than skipping scans.
             docker run --rm \
-              -v /var/run/docker.sock:/var/run/docker.sock \
               -v "$TRIVY_CACHE_DIR:/root/.cache/" \
-              aquasec/trivy:latest image --timeout 10m --skip-db-update \
-              --exit-code 1 --severity CRITICAL --ignore-unfixed \
-              "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
-          done
-        '''
+              aquasec/trivy:latest image --timeout 10m \
+              --db-repository "mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2" \
+              --download-db-only
+
+            for svc in $SERVICES frontend api-gateway; do
+              echo "Checking ${svc} with Trivy..."
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                -v "$TRIVY_CACHE_DIR:/root/.cache/" \
+                aquasec/trivy:latest image --timeout 10m --skip-db-update \
+                --exit-code 1 --severity CRITICAL --ignore-unfixed \
+                "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
+            done
+          ''', '''
+            @echo off
+            set "TRIVY_CACHE_DIR=%WORKSPACE%\\.trivy-cache"
+            if not exist "%TRIVY_CACHE_DIR%" mkdir "%TRIVY_CACHE_DIR%"
+
+            docker run --rm -v "%TRIVY_CACHE_DIR%:/root/.cache/" aquasec/trivy:latest image --timeout 10m --db-repository "mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2" --download-db-only || exit /b 1
+
+            for %%S in (%SERVICES% frontend api-gateway) do (
+              echo Checking %%S with Trivy...
+              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "%TRIVY_CACHE_DIR%:/root/.cache/" aquasec/trivy:latest image --timeout 10m --skip-db-update --exit-code 1 --severity CRITICAL --ignore-unfixed "%ECR_REGISTRY%/securebank/%%S:%IMAGE_TAG%" || exit /b 1
+            )
+          ''')
+        }
       }
     }
 
@@ -255,17 +449,27 @@ pipeline {
       }
       steps {
         withCredentials([usernamePassword(credentialsId: 'aws-ecr-creds', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
-          sh '''
-            set +x
-            set -e
-            export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
-            export AWS_DEFAULT_REGION="$AWS_REGION"
-            export AWS_PAGER=""
-            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
-            for svc in $SERVICES frontend api-gateway; do
-              docker push "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
-            done
-          '''
+          script {
+            runCrossPlatform('''
+              set +x
+              set -e
+              export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+              export AWS_DEFAULT_REGION="$AWS_REGION"
+              export AWS_PAGER=""
+              aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+              for svc in $SERVICES frontend api-gateway; do
+                docker push "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
+              done
+            ''', '''
+              @echo off
+              set "AWS_DEFAULT_REGION=%AWS_REGION%"
+              set "AWS_PAGER="
+              aws ecr get-login-password --region "%AWS_REGION%" | docker login --username AWS --password-stdin "%ECR_REGISTRY%" || exit /b 1
+              for %%S in (%SERVICES% frontend api-gateway) do (
+                docker push "%ECR_REGISTRY%/securebank/%%S:%IMAGE_TAG%" || exit /b 1
+              )
+            ''')
+          }
         }
       }
     }
@@ -282,15 +486,25 @@ pipeline {
       }
       steps {
         withCredentials([usernamePassword(credentialsId: 'Git', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
-          sh '''
-            set -e
-            sed -i "s|tag: .*|tag: \"${IMAGE_TAG}\"|" helm/securebank/values-prod.yaml
-            git config user.name "jenkins-ci"
-            git config user.email "ci@securebank.local"
-            git add helm/securebank/values-prod.yaml
-            git commit -m "chore(gitops): bump SecureBank image tag to ${IMAGE_TAG}" || true
-            git push "https://${GIT_USER}:${GIT_TOKEN}@github.com/nandanaShaji77/SecureBank.git" "HEAD:${GITOPS_BRANCH}"
-          '''
+          script {
+            runCrossPlatform('''
+              set -e
+              sed -i "s|tag: .*|tag: \\"${IMAGE_TAG}\\"|" helm/securebank/values-prod.yaml
+              git config user.name "jenkins-ci"
+              git config user.email "ci@securebank.local"
+              git add helm/securebank/values-prod.yaml
+              git commit -m "chore(gitops): bump SecureBank image tag to ${IMAGE_TAG}" || true
+              git push "https://${GIT_USER}:${GIT_TOKEN}@github.com/nandanaShaji77/SecureBank.git" "HEAD:${GITOPS_BRANCH}"
+            ''', '''
+              @echo off
+              powershell -NoProfile -ExecutionPolicy Bypass -Command "(Get-Content 'helm/securebank/values-prod.yaml') -replace 'tag: .*', ('tag: ' + [char]34 + $env:IMAGE_TAG + [char]34) | Set-Content 'helm/securebank/values-prod.yaml'" || exit /b 1
+              git config user.name "jenkins-ci" || exit /b 1
+              git config user.email "ci@securebank.local" || exit /b 1
+              git add helm/securebank/values-prod.yaml || exit /b 1
+              git diff --cached --quiet || git commit -m "chore(gitops): bump SecureBank image tag to %IMAGE_TAG%" || exit /b 1
+              git push "https://%GIT_USER%:%GIT_TOKEN%@github.com/nandanaShaji77/SecureBank.git" "HEAD:%GITOPS_BRANCH%" || exit /b 1
+            ''')
+          }
         }
       }
     }
@@ -304,5 +518,13 @@ pipeline {
         }
       }
     }
+  }
+}
+
+def runCrossPlatform(String unixScript, String winBat) {
+  if (isUnix()) {
+    sh unixScript
+  } else {
+    bat winBat
   }
 }
