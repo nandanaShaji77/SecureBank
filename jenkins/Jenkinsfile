@@ -44,23 +44,33 @@ pipeline {
         withCredentials([usernamePassword(credentialsId: 'aws-ecr-creds', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
           sh '''
             set +x
+            set -e
             export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
             export AWS_DEFAULT_REGION="$AWS_REGION"
             export AWS_PAGER=""
             actual_account=$(aws sts get-caller-identity --query Account --output text)
             if [ "$actual_account" != "$AWS_ACCOUNT_ID" ]; then
-              echo "AWS credential account does not match configured AWS_ACCOUNT_ID. Check the Jenkinsfile account and credential; no secret values were printed."
+              echo "AWS credential account does not match configured AWS_ACCOUNT_ID. Check the Jenkinsfile account; no secret values were printed."
               exit 1
             fi
             echo "AWS identity verified for the configured account."
+            missing=0
             for repository in auth-service account-service transaction-service payment-service fraud-detection-service notification-service admin-service frontend api-gateway; do
-              aws ecr describe-repositories \\
+              if aws ecr describe-repositories \\
                 --registry-id "$AWS_ACCOUNT_ID" \\
                 --repository-names "securebank/$repository" \\
                 --query 'repositories[0].repositoryName' \\
-                --output text >/dev/null
-              echo "ECR repository available: securebank/$repository"
+                --output text >/dev/null 2>&1; then
+                echo "ECR repository available: securebank/$repository"
+              else
+                echo "ECR repository missing or access denied: securebank/$repository"
+                missing=1
+              fi
             done
+            if [ "$missing" -ne 0 ]; then
+              echo "Create the listed ECR repositories or grant ecr:DescribeRepositories, then rerun this read-only check."
+              exit 1
+            fi
             echo "Read-only AWS/ECR verification passed. No images were pushed."
           '''
         }
@@ -209,10 +219,21 @@ pipeline {
       steps {
         sh '''
           set -e
+          TRIVY_CACHE_DIR="$WORKSPACE/.trivy-cache"
+          mkdir -p "$TRIVY_CACHE_DIR"
           for svc in $SERVICES frontend api-gateway; do
-            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-              aquasec/trivy:latest image --exit-code 1 --severity CRITICAL --ignore-unfixed \
-              "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
+            echo "Checking ${svc} with Trivy vulnerability database..."
+            if ! docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$TRIVY_CACHE_DIR:/root/.cache/" \
+              aquasec/trivy:latest image --timeout 10m \
+              --db-repository ghcr.io/aquasecurity/trivy-db:2 \
+              --db-repository mirror.gcr.io/aquasec/trivy-db:2 \
+              --exit-code 1 --severity CRITICAL --ignore-unfixed \
+              "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"; then
+              echo "Trivy scan failed for ${svc}; failing the pipeline."
+              exit 1
+            fi
           done
         '''
       }
