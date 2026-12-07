@@ -8,6 +8,7 @@ pipeline {
   }
 
   parameters {
+    booleanParam(name: 'VERIFY_AWS_ECR_ONLY', defaultValue: false, description: 'Only verify aws-ecr-creds identity and required ECR repositories; do not build or push images')
     booleanParam(name: 'RUN_INTEGRATION', defaultValue: true, description: 'Run live integration and Newman API verification')
     booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube scan (requires SONAR_HOST_URL and SONAR_TOKEN)')
     booleanParam(name: 'RUN_OWASP', defaultValue: false, description: 'Run OWASP Dependency-Check container scan')
@@ -27,12 +28,50 @@ pipeline {
 
   stages {
     stage('1. Checkout') {
+      when {
+        not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+      }
       steps {
         checkout scm
       }
     }
 
+    stage('AWS/ECR Credential Verification (read-only)') {
+      when {
+        expression { return params.VERIFY_AWS_ECR || params.VERIFY_AWS_ECR_ONLY }
+      }
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'aws-ecr-creds', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+          sh '''
+            set +x
+            export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+            export AWS_DEFAULT_REGION="$AWS_REGION"
+            export AWS_PAGER=""
+            actual_account=$(aws sts get-caller-identity --query Account --output text)
+            if [ "$actual_account" != "$AWS_ACCOUNT_ID" ]; then
+              echo "AWS credential account does not match configured AWS_ACCOUNT_ID. Check the Jenkinsfile account and credential; no secret values were printed."
+              exit 1
+            fi
+            echo "AWS identity verified for the configured account."
+            for repository in auth-service account-service transaction-service payment-service fraud-detection-service notification-service admin-service frontend api-gateway; do
+              aws ecr describe-repositories \\
+                --registry-id "$AWS_ACCOUNT_ID" \\
+                --repository-names "securebank/$repository" \\
+                --query 'repositories[0].repositoryName' \\
+                --output text >/dev/null
+              echo "ECR repository available: securebank/$repository"
+            done
+            echo "Read-only AWS/ECR verification passed. No images were pushed."
+          '''
+        }
+      }
+    }
+
     stage('2. Install & Build') {
+      when {
+        not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+      }
+
       steps {
         sh '''
           set -e
@@ -46,6 +85,9 @@ pipeline {
     }
 
     stage('3. Unit Tests') {
+      when {
+        not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+      }
       steps {
         sh '''
           set -e
@@ -59,7 +101,10 @@ pipeline {
 
     stage('4. API & Integration Verification') {
       when {
-        expression { return params.RUN_INTEGRATION }
+        allOf {
+          expression { return params.RUN_INTEGRATION }
+          not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+        }
       }
       steps {
         sh '''
@@ -91,7 +136,10 @@ pipeline {
 
     stage('5. SonarQube Code Quality') {
       when {
-        expression { return params.RUN_SONAR }
+        allOf {
+          expression { return params.RUN_SONAR }
+          not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+        }
       }
       steps {
         sh '''
@@ -106,6 +154,9 @@ pipeline {
     }
 
     stage('6. Gitleaks Secret Detection') {
+      when {
+        not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+      }
       steps {
         sh '''
           docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
@@ -116,7 +167,10 @@ pipeline {
 
     stage('7. OWASP Dependency-Check') {
       when {
-        expression { return params.RUN_OWASP }
+        allOf {
+          expression { return params.RUN_OWASP }
+          not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+        }
       }
       steps {
         sh '''
@@ -130,6 +184,9 @@ pipeline {
     }
 
     stage('8. Build Docker Images') {
+      when {
+        not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+      }
       steps {
         sh '''
           set -e
@@ -144,7 +201,10 @@ pipeline {
 
     stage('9. Trivy Container Vulnerability Scan') {
       when {
-        expression { return params.RUN_TRIVY }
+        allOf {
+          expression { return params.RUN_TRIVY }
+          not { expression { return params.VERIFY_AWS_ECR_ONLY } }
+        }
       }
       steps {
         sh '''
@@ -160,27 +220,39 @@ pipeline {
 
     stage('10. Push Images to Amazon ECR') {
       when {
-        anyOf {
-          branch 'main'
-          expression { return params.PUSH_TO_ECR }
+        allOf {
+          anyOf {
+            branch 'main'
+            expression { return params.PUSH_TO_ECR }
+          }
+          not { expression { return params.VERIFY_AWS_ECR_ONLY } }
         }
       }
       steps {
-        sh '''
-          set -e
-          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
-          for svc in $SERVICES frontend api-gateway; do
-            docker push "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
-          done
-        '''
+        withCredentials([usernamePassword(credentialsId: 'aws-ecr-creds', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+          sh '''
+            set +x
+            set -e
+            export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+            export AWS_DEFAULT_REGION="$AWS_REGION"
+            export AWS_PAGER=""
+            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+            for svc in $SERVICES frontend api-gateway; do
+              docker push "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
+            done
+          '''
+        }
       }
     }
 
     stage('11. Update GitOps Manifests for Argo CD') {
       when {
-        anyOf {
-          branch 'main'
-          expression { return params.UPDATE_GITOPS }
+        allOf {
+          anyOf {
+            branch 'main'
+            expression { return params.UPDATE_GITOPS }
+          }
+          not { expression { return params.VERIFY_AWS_ECR_ONLY } }
         }
       }
       steps {
@@ -201,7 +273,11 @@ pipeline {
 
   post {
     always {
-      archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
+      script {
+        if (env.WORKSPACE) {
+          archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
+        }
+      }
     }
   }
 }
