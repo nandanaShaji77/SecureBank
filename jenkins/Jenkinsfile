@@ -221,19 +221,24 @@ pipeline {
           set -e
           TRIVY_CACHE_DIR="$WORKSPACE/.trivy-cache"
           mkdir -p "$TRIVY_CACHE_DIR"
+
+          # Download the vulnerability DB once, preferring Google's mirror.
+          # If neither mirror is reachable, fail closed rather than skipping scans.
+          docker run --rm \
+            -v "$TRIVY_CACHE_DIR:/root/.cache/" \
+            aquasec/trivy:latest image --timeout 10m \
+            --db-repository mirror.gcr.io/aquasec/trivy-db:2 \
+            --db-repository ghcr.io/aquasecurity/trivy-db:2 \
+            --download-db-only
+
           for svc in $SERVICES frontend api-gateway; do
-            echo "Checking ${svc} with Trivy vulnerability database..."
-            if ! docker run --rm \
+            echo "Checking ${svc} with Trivy..."
+            docker run --rm \
               -v /var/run/docker.sock:/var/run/docker.sock \
               -v "$TRIVY_CACHE_DIR:/root/.cache/" \
-              aquasec/trivy:latest image --timeout 10m \
-              --db-repository ghcr.io/aquasecurity/trivy-db:2 \
-              --db-repository mirror.gcr.io/aquasec/trivy-db:2 \
+              aquasec/trivy:latest image --timeout 10m --skip-db-update \
               --exit-code 1 --severity CRITICAL --ignore-unfixed \
-              "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"; then
-              echo "Trivy scan failed for ${svc}; failing the pipeline."
-              exit 1
-            fi
+              "${ECR_REGISTRY}/securebank/${svc}:${IMAGE_TAG}"
           done
         '''
       }
