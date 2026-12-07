@@ -1,5 +1,5 @@
 image:
-  registry: 123456789012.dkr.ecr.us-east-1.amazonaws.com/securebank
+  registry: 939628367535.dkr.ecr.us-east-1.amazonaws.com/securebank
   tag: "latest"
   pullPolicy: IfNotPresent
 

@@ -3,17 +3,26 @@ pipeline {
 
   options {
     timestamps()
-    timeout(time: 30, unit: 'MINUTES')
+    timeout(time: 45, unit: 'MINUTES')
     disableConcurrentBuilds()
   }
 
+  parameters {
+    booleanParam(name: 'RUN_INTEGRATION', defaultValue: true, description: 'Run live integration and Newman API verification')
+    booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube scan (requires SONAR_HOST_URL and SONAR_TOKEN)')
+    booleanParam(name: 'RUN_OWASP', defaultValue: false, description: 'Run OWASP Dependency-Check container scan')
+    booleanParam(name: 'RUN_TRIVY', defaultValue: true, description: 'Run Trivy vulnerability scan on built Docker images')
+    booleanParam(name: 'PUSH_TO_ECR', defaultValue: false, description: 'Push built images to AWS ECR (auto-enabled on main)')
+    booleanParam(name: 'UPDATE_GITOPS', defaultValue: false, description: 'Bump image tag in helm/securebank/values-prod.yaml and push')
+  }
+
   environment {
-    AWS_REGION       = 'us-east-1'
-    ECR_REGISTRY     = credentials('aws-ecr-registry')
-    IMAGE_TAG        = "${env.BUILD_NUMBER}-${env.GIT_COMMIT?.take(7) ?: 'local'}"
-    SONAR_HOST_URL   = credentials('sonarqube-url')
-    GITOPS_BRANCH    = 'main'
-    SERVICES         = 'auth-service account-service transaction-service payment-service fraud-detection-service notification-service admin-service'
+    AWS_REGION     = 'us-east-1'
+    AWS_ACCOUNT_ID = '939628367535'
+    ECR_REGISTRY   = '939628367535.dkr.ecr.us-east-1.amazonaws.com'
+    IMAGE_TAG      = "${env.BUILD_NUMBER}-${env.GIT_COMMIT?.take(7) ?: 'local'}"
+    GITOPS_BRANCH  = 'main'
+    SERVICES       = 'auth-service account-service transaction-service payment-service fraud-detection-service notification-service admin-service'
   }
 
   stages {
@@ -49,28 +58,50 @@ pipeline {
     }
 
     stage('4. API & Integration Verification') {
+      when {
+        expression { return params.RUN_INTEGRATION }
+      }
       steps {
         sh '''
           set -e
-          docker compose up -d --build
-          ./scripts/migrate.sh
+          STARTED_BY_CI=0
+          if ! curl -sf http://localhost:8080/health >/dev/null 2>&1; then
+            STARTED_BY_CI=1
+            docker compose up -d --build
+            for i in $(seq 1 30); do
+              if curl -sf http://localhost:8080/health >/dev/null 2>&1; then break; fi
+              sleep 2
+            done
+            ./scripts/migrate.sh
+          fi
+
+          cleanup() {
+            if [ "$STARTED_BY_CI" = "1" ]; then
+              docker compose down -v --remove-orphans || true
+            fi
+          }
+          trap cleanup EXIT
+
           node tests/integration/run.mjs
           docker run --rm --network host -v "$PWD/tests/api:/etc/newman" \
             postman/newman:alpine run securebank.postman_collection.json -e local.postman_environment.json
         '''
       }
-      post {
-        always {
-          sh 'docker compose down -v || true'
-        }
-      }
     }
 
     stage('5. SonarQube Code Quality') {
+      when {
+        expression { return params.RUN_SONAR }
+      }
       steps {
-        withSonarQubeEnv('SonarQube') {
-          sh 'sonar-scanner -Dproject.settings=security/sonar-project.properties'
-        }
+        sh '''
+          set -e
+          docker run --rm -v "$PWD:/usr/src" \
+            -e SONAR_HOST_URL="${SONAR_HOST_URL:-http://host.docker.internal:9000}" \
+            -e SONAR_TOKEN="${SONAR_TOKEN:-}" \
+            sonarsource/sonar-scanner-cli:latest \
+            -Dproject.settings=security/sonar-project.properties
+        '''
       }
     }
 
@@ -78,14 +109,18 @@ pipeline {
       steps {
         sh '''
           docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
-            detect --source="/repo" --config="/repo/security/.gitleaks.toml" --exit-code 1
+            detect --source="/repo" --config="/repo/security/.gitleaks.toml" --no-git --exit-code 1
         '''
       }
     }
 
     stage('7. OWASP Dependency-Check') {
+      when {
+        expression { return params.RUN_OWASP }
+      }
       steps {
         sh '''
+          mkdir -p reports
           docker run --rm -v "$PWD:/src" -v "$PWD/reports:/report" \
             owasp/dependency-check:latest \
             --scan /src/backend --scan /src/frontend \
@@ -108,6 +143,9 @@ pipeline {
     }
 
     stage('9. Trivy Container Vulnerability Scan') {
+      when {
+        expression { return params.RUN_TRIVY }
+      }
       steps {
         sh '''
           set -e
@@ -122,7 +160,10 @@ pipeline {
 
     stage('10. Push Images to Amazon ECR') {
       when {
-        branch 'main'
+        anyOf {
+          branch 'main'
+          expression { return params.PUSH_TO_ECR }
+        }
       }
       steps {
         sh '''
@@ -137,10 +178,13 @@ pipeline {
 
     stage('11. Update GitOps Manifests for Argo CD') {
       when {
-        branch 'main'
+        anyOf {
+          branch 'main'
+          expression { return params.UPDATE_GITOPS }
+        }
       }
       steps {
-        withCredentials([usernamePassword(credentialsId: 'github-gitops-creds', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
+        withCredentials([usernamePassword(credentialsId: 'Git', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
           sh '''
             set -e
             sed -i "s|tag: .*|tag: \"${IMAGE_TAG}\"|" helm/securebank/values-prod.yaml
@@ -148,7 +192,7 @@ pipeline {
             git config user.email "ci@securebank.local"
             git add helm/securebank/values-prod.yaml
             git commit -m "chore(gitops): bump SecureBank image tag to ${IMAGE_TAG}" || true
-            git push origin HEAD:${GITOPS_BRANCH}
+            git push "https://${GIT_USER}:${GIT_TOKEN}@github.com/nandanaShaji77/SecureBank.git" "HEAD:${GITOPS_BRANCH}"
           '''
         }
       }

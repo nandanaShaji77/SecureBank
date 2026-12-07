@@ -10,5 +10,5 @@ variable "db_password" {
 
 variable "backup_bucket_name" {
   type    = string
-  default = "securebank-dev-backups-placeholder"
+  default = "securebank-dev-backups-939628367535"
 }
