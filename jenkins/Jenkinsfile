@@ -10,8 +10,8 @@ pipeline {
   parameters {
     booleanParam(name: 'VERIFY_AWS_ECR_ONLY', defaultValue: false, description: 'Only verify aws-ecr-creds identity and required ECR repositories; do not build or push images')
     booleanParam(name: 'RUN_INTEGRATION', defaultValue: true, description: 'Run live integration and Newman API verification')
-    booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube scan (requires SONAR_HOST_URL and SONAR_TOKEN)')
-    booleanParam(name: 'RUN_OWASP', defaultValue: false, description: 'Run OWASP Dependency-Check container scan')
+    booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube scan (requires reachable SonarQube and Jenkins credential sonarqube-token)')
+    booleanParam(name: 'RUN_OWASP', defaultValue: true, description: 'Run OWASP Dependency-Check container scan')
     booleanParam(name: 'RUN_TRIVY', defaultValue: true, description: 'Run Trivy vulnerability scan on built Docker images')
     booleanParam(name: 'PUSH_TO_ECR', defaultValue: false, description: 'Push built images to AWS ECR (auto-enabled on main)')
     booleanParam(name: 'UPDATE_GITOPS', defaultValue: false, description: 'Bump image tag in helm/securebank/values-prod.yaml and push')
@@ -152,14 +152,22 @@ pipeline {
         }
       }
       steps {
-        sh '''
-          set -e
-          docker run --rm -v "$PWD:/usr/src" \
-            -e SONAR_HOST_URL="${SONAR_HOST_URL:-http://host.docker.internal:9000}" \
-            -e SONAR_TOKEN="${SONAR_TOKEN:-}" \
-            sonarsource/sonar-scanner-cli:latest \
-            -Dproject.settings=security/sonar-project.properties
-        '''
+        withCredentials([string(credentialsId: 'sonarqube-token', variable: 'SONAR_TOKEN')]) {
+          sh '''
+            set +x
+            set -e
+            if [ -z "${SONAR_HOST_URL:-}" ]; then
+              echo "SONAR_HOST_URL is not configured. Set it in Jenkins global environment before enabling RUN_SONAR."
+              exit 1
+            fi
+            docker run --rm \
+              -v "$PWD:/usr/src" \
+              -e SONAR_HOST_URL="$SONAR_HOST_URL" \
+              -e SONAR_TOKEN="$SONAR_TOKEN" \
+              sonarsource/sonar-scanner-cli:latest \
+              -Dproject.settings=security/sonar-project.properties
+          '''
+        }
       }
     }
 
@@ -169,8 +177,20 @@ pipeline {
       }
       steps {
         sh '''
-          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
-            detect --source="/repo" --config="/repo/security/.gitleaks.toml" --no-git --exit-code 1
+          set -eu
+          scan_dir=$(mktemp -d "$WORKSPACE/gitleaks-src.XXXXXX")
+          cleanup() { rm -rf "$scan_dir"; }
+          trap cleanup EXIT
+
+          # Scan only files tracked in this checkout. Scanning the whole Jenkins
+          # workspace with --no-git also walked node_modules and stalled Gitleaks.
+          git archive --format=tar HEAD | tar -xf - -C "$scan_dir"
+          docker run --rm \
+            -v "$scan_dir:/repo:ro" \
+            zricethezav/gitleaks:latest detect \
+            --source=/repo \
+            --config=/repo/security/.gitleaks.toml \
+            --no-git --timeout 120 --exit-code 1
         '''
       }
     }
@@ -184,11 +204,21 @@ pipeline {
       }
       steps {
         sh '''
+          set -e
           mkdir -p reports
-          docker run --rm -v "$PWD:/src" -v "$PWD/reports:/report" \
+          docker run --rm --memory=3g --cpus=2 \
+            -v "$PWD:/src" -v "$PWD/reports:/report" \
             owasp/dependency-check:latest \
             --scan /src/backend --scan /src/frontend \
-            --format HTML --format JSON --out /report --project SecureBank
+            --format HTML --format JSON --out /report --project SecureBank \
+            --noupdate || {
+              status=$?
+              if [ ! -f reports/dependency-check-report.html ]; then
+                echo "Dependency-Check did not complete. Verify its NVD API key/network, or enable an online update and retry."
+                exit "$status"
+              fi
+              exit "$status"
+            }
         '''
       }
     }
@@ -222,13 +252,18 @@ pipeline {
           TRIVY_CACHE_DIR="$WORKSPACE/.trivy-cache"
           mkdir -p "$TRIVY_CACHE_DIR"
 
-          # Download the vulnerability DB once, preferring Google's mirror.
-          # If neither mirror is reachable, fail closed rather than skipping scans.
+          # Refresh the DB in the same cache volume used by each image scan.
+          # Mirror ordering matches Trivy's comma-separated repository option.
           docker run --rm \
             -v "$TRIVY_CACHE_DIR:/root/.cache/" \
             aquasec/trivy:latest image --timeout 10m \
             --db-repository "mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2" \
             --download-db-only
+          docker run --rm \
+            -v "$TRIVY_CACHE_DIR:/root/.cache/" \
+            aquasec/trivy:latest image --timeout 10m \
+            --java-db-repository "mirror.gcr.io/aquasec/trivy-java-db:1,ghcr.io/aquasecurity/trivy-java-db:1" \
+            --download-java-db-only
 
           for svc in $SERVICES frontend api-gateway; do
             echo "Checking ${svc} with Trivy..."
